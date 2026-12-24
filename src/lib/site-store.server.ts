@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { BlobReadError, createPublicReader, publicScope } from "./public-reader.server";
 import { herbs } from "./herbs";
 import { builtinSlugs, type ManagedEntry, normalizeEntry, parseStoredEntry, slugify } from "./entries";
 import {
@@ -17,7 +18,6 @@ import {
   urlsToPrune,
   writeAfterReread,
   lockDecision,
-  publicFallback,
   FRESH_READ_LIMIT,
   UNCERTAIN_SAVE,
   confirmFreshBody,
@@ -93,12 +93,20 @@ function empty(): SiteEdits {
   return { revision: 0, copy: {}, images: {}, herbs: {}, entries: [], theme: null, styles: {} };
 }
 
-let publicCache: { at: number; data: SiteEdits } | null = null;
+const publicReader = createPublicReader<SiteEdits>(PUBLIC_CACHE_MS, () => publicScope("journal-v1", token()), (doc) => {
+  const published = toPublicDoc(doc);
+  return {
+    ...published,
+    entries: published.entries.map((entry) => ({
+      ...entry, history: entry.history.filter((item) => item.status === "published"),
+    })),
+  };
+});
 let cutoverLatch: CutoverPlan | null = null;
 
 /** Tylko testy. Produkcja nie woła tej funkcji. */
 export function resetPublicCacheForTests() {
-  publicCache = null;
+  publicReader.reset();
   cutoverLatch = null;
 }
 
@@ -248,7 +256,7 @@ async function blobList(prefix: string) {
     const res = await fetch(url, {
       headers: { authorization: `Bearer ${key}`, "x-api-version": BLOB_API },
     });
-    if (!res.ok) throw new Error(`Odczyt nie powiódł się (${res.status}).`);
+    if (!res.ok) throw new BlobReadError(res.status);
     return res.json() as Promise<unknown>;
   });
 }
@@ -261,7 +269,7 @@ async function blobHead(pathname: string) {
     headers: { authorization: `Bearer ${key}`, "x-api-version": BLOB_API },
   });
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`Odczyt nie powiódł się (${res.status}).`);
+  if (!res.ok) throw new BlobReadError(res.status);
   return (await res.json()) as BlobMeta;
 }
 
@@ -638,6 +646,7 @@ async function writePointer(pathname: string, revision: number, url: string, sha
 
 async function writePublicPointer(revision: number, url: string, sha: string) {
   await writePointer(PUBLIC_CURRENT, revision, url, sha, false, 0);
+  await publicReader.invalidate();
 }
 
 async function writePrivatePointer(revision: number, url: string, sha: string) {
@@ -787,43 +796,31 @@ async function loadUnpointedPublic(): Promise<SiteEdits> {
 }
 
 async function loadPublic(): Promise<SiteEdits> {
-  if (publicCache && Date.now() - publicCache.at < PUBLIC_CACHE_MS) return publicCache.data;
   const pointerUrl = publicBlobUrl(PUBLIC_CURRENT);
   if (!pointerUrl) return empty();
+  const got = await fetchStore(pointerUrl);
+  if (got.status === 404) return publicReader.legacy(loadUnpointedPublic);
+  if (got.status < 200 || got.status >= 300) throw new Error(`Odczyt treści nie powiódł się (${got.status}).`);
+  let row: { revision?: unknown; url?: unknown; sha?: unknown; committed?: unknown };
   try {
-    const got = await fetchStore(pointerUrl);
-    if (got.status === 404) {
-      const published = await loadUnpointedPublic();
-      publicCache = { at: Date.now(), data: published };
-      return published;
-    }
-    if (got.status < 200 || got.status >= 300) throw new Error(`Odczyt treści nie powiódł się (${got.status}).`);
-    let row: { revision?: unknown; url?: unknown; sha?: unknown; committed?: unknown };
-    try {
-      row = JSON.parse(got.body) as { revision?: unknown; url?: unknown; sha?: unknown; committed?: unknown };
-    } catch {
-      throw new Error("Kopia jest uszkodzona.");
-    }
-    if (!acceptPublicPointer(row)) throw new Error("Kopia jest uszkodzona.");
-    const doc = await fetchCdnDoc(row.url as string);
-    if (
-      confirmFreshBody({
-        readable: true,
-        revision: doc.revision,
-        expectedRevision: row.revision as number,
-        sha: payloadSha(canonicalEdits(doc)),
-        expectedSha: row.sha as string,
-      }) !== "ok"
-    ) {
-      throw new Error("Kopia jest uszkodzona.");
-    }
-    const published = toPublicDoc(doc);
-    publicCache = { at: Date.now(), data: published };
-    return published;
-  } catch (error) {
-    if (publicCache) return publicCache.data;
-    throw error;
+    row = JSON.parse(got.body) as { revision?: unknown; url?: unknown; sha?: unknown; committed?: unknown };
+  } catch {
+    throw new Error("Kopia jest uszkodzona.");
   }
+  if (!acceptPublicPointer(row)) throw new Error("Kopia jest uszkodzona.");
+  const doc = await fetchCdnDoc(row.url as string);
+  if (
+    confirmFreshBody({
+      readable: true,
+      revision: doc.revision,
+      expectedRevision: row.revision as number,
+      sha: payloadSha(canonicalEdits(doc)),
+      expectedSha: row.sha as string,
+    }) !== "ok"
+  ) {
+    throw new Error("Kopia jest uszkodzona.");
+  }
+  return toPublicDoc(doc);
 }
 
 function clone(doc: SiteEdits): SiteEdits {
@@ -840,12 +837,7 @@ function clone(doc: SiteEdits): SiteEdits {
 
 export async function readPublicEdits(): Promise<SiteEdits> {
   if (!token()) return empty();
-  try {
-    return await loadPublic();
-  } catch (error) {
-    console.error("Nie udało się odczytać treści strony.");
-    return publicFallback(publicCache?.data ?? null, error);
-  }
+  return publicReader.read(loadPublic);
 }
 
 async function readForWrite(): Promise<SiteEdits> {
@@ -988,7 +980,7 @@ async function writeEdits(doc: SiteEdits, afterPrivate?: (written: SiteEdits) =>
       if (error instanceof Error && error.message === "Kopia jest uszkodzona.") throw error;
       throw new Error(UNCERTAIN_SAVE);
     }
-    publicCache = { at: Date.now(), data: published };
+    publicReader.reset(published);
   } catch (error) {
     if (lockUrl) await blobDelete([lockUrl]);
     throw error;
@@ -1271,7 +1263,7 @@ async function healPublic() {
   await confirmPointer(journal.url, { revision: commit.revision, url: saved.url, sha: stamp.sha }, false);
   await writePublicPointer(commit.revision, saved.url, stamp.sha);
   await writePrivatePointer(commit.revision, priv.url, priv.sha);
-  publicCache = { at: Date.now(), data: published };
+  publicReader.reset(published);
 }
 
 async function expandSealedImages(doc: SiteEdits) {
@@ -1442,7 +1434,7 @@ export async function applyPublicCutover(confirm: boolean): Promise<CutoverPlan>
     cutoverLatch = null;
     const check = await collectCutover();
     if (check.action !== "already" || check.revision < 1) throw new Error(UNCERTAIN_SAVE);
-    publicCache = null;
+    publicReader.reset();
     return check;
   }
   await writePublicPointer(plan.revision, plan.url, plan.sha);
@@ -1451,7 +1443,7 @@ export async function applyPublicCutover(confirm: boolean): Promise<CutoverPlan>
   if (check.action !== "already" || check.revision !== plan.revision || check.sha !== plan.sha) {
     throw new Error(UNCERTAIN_SAVE);
   }
-  publicCache = null;
+  publicReader.reset();
   return check;
 }
 

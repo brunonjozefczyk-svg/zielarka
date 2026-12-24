@@ -205,7 +205,8 @@ test("świeży Blob: 404, zła suma, przerwana publikacja i odtworzenie", async 
     const coldGets = calls.filter((item) => item.startsWith("GET ")).length;
     const beforeSteady = calls.length;
     resetPublicCacheForTests();
-    await readPublicEdits();
+    const parallel = await Promise.all(Array.from({ length: 100 }, () => readPublicEdits()));
+    assert.ok(parallel.every((doc) => doc.copy["home.note"] === "mieta"));
     const steady = calls.slice(beforeSteady);
     assert.equal(
       steady.filter((item) => item.startsWith("LIST")).length,
@@ -258,6 +259,9 @@ test("świeży Blob: 404, zła suma, przerwana publikacja i odtworzenie", async 
       resetPublicCacheForTests();
       const beforeBlock = calls.length;
       await assert.rejects(() => readPublicEdits(), /403|429|500|503|chwilowo niedostępny/);
+      const retries = await Promise.allSettled(Array.from({ length: 99 }, () => readPublicEdits()));
+      assert.ok(retries.every((result) => result.status === "rejected"));
+      assert.equal(calls.slice(beforeBlock).filter((call) => call === "GET " + pointerPath).length, 1);
       assert.equal(
         calls.slice(beforeBlock).some((item) => item.startsWith("LIST")),
         false,

@@ -1,5 +1,5 @@
 {
-  "git": { "deploymentEnabled": { "analityka": false, "codex/analityka-review": false, "optymalizacja-szybkosc": false } },
+  "git": { "deploymentEnabled": { "analityka": false, "codex/analityka-review": false, "optymalizacja-szybkosc": false, "codex/blob-public-reads": false } },
   "headers": [
     {
       "source": "/(.*)",

@@ -5,6 +5,8 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { canonicalEdits } from "./cms-guard.ts";
 import { openJson, payloadSha, sealJson } from "./draft-seal.server.ts";
@@ -663,7 +665,7 @@ test("izolowany CMS: edytor, kopia, utrata magazynu i koszt listy", async () => 
     const beforeBadPointer = calls.length;
     await assert.rejects(() => readPublicEdits(), /uszkodzona|chwilowo/);
     assert.equal(calls.slice(beforeBadPointer).some((item) => item.startsWith("LIST")), false);
-    writeFileSync("/tmp/zielarka-perf.json", JSON.stringify(timings));
+    writeFileSync(join(tmpdir(), "zielarka-perf.json"), JSON.stringify(timings));
   } finally {
     restoreEnv();
   }

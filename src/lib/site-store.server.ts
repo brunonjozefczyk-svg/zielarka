@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { BlobReadError, createPublicReader, publicScope } from "./public-reader.server";
 import { herbs } from "./herbs";
 import { builtinSlugs, type ManagedEntry, normalizeEntry, parseStoredEntry, slugify } from "./entries";
 
@@ -16,7 +17,20 @@ function empty(): SiteEdits {
   return { copy: {}, images: {}, herbs: {}, entries: [] };
 }
 
-let cache: { at: number; data: SiteEdits } | null = null;
+function published(doc: SiteEdits): SiteEdits {
+  const entries = doc.entries.filter((entry) => entry.status === "published")
+    .map((entry) => ({ ...entry, history: entry.history.filter((item) => item.status === "published") }));
+  const drafts = doc.entries.filter((entry) => entry.status !== "published");
+  const draftKeys = new Set(drafts.map((entry) => "img.herb." + entry.slug));
+  const privateImages = new Set(drafts.map((entry) => entry.image).filter(Boolean));
+  for (const entry of entries) privateImages.delete(entry.image);
+  const images = Object.fromEntries(Object.entries(doc.images).filter(
+    ([id, url]) => !draftKeys.has(id) && !privateImages.has(url),
+  ));
+  return { copy: doc.copy, images, herbs: doc.herbs, entries };
+}
+
+const publicReader = createPublicReader<SiteEdits>(5000, () => publicScope("live-v1", token()), published);
 
 function token() {
   return process.env.BLOB_READ_WRITE_TOKEN?.trim() || "";
@@ -63,7 +77,7 @@ async function blobHead(pathname: string) {
     headers: { authorization: `Bearer ${key}`, "x-api-version": BLOB_API },
   });
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`Odczyt nie powiódł się (${res.status}).`);
+  if (!res.ok) throw new BlobReadError(res.status);
   return (await res.json()) as { url?: string };
 }
 
@@ -76,7 +90,7 @@ async function blobList(prefix: string) {
   const res = await fetch(url, {
     headers: { authorization: `Bearer ${key}`, "x-api-version": BLOB_API },
   });
-  if (!res.ok) throw new Error(`Odczyt nie powiódł się (${res.status}).`);
+  if (!res.ok) throw new BlobReadError(res.status);
   const data = (await res.json()) as { blobs?: BlobMeta[] };
   return data.blobs ?? [];
 }
@@ -117,26 +131,18 @@ function parseDoc(data: Partial<SiteEdits>): SiteEdits {
 
 async function fetchDoc(url: string) {
   const res = await fetch(url, { cache: "no-store" });
-  if (!res.ok) throw new Error(`Odczyt treści nie powiódł się (${res.status}).`);
+  if (!res.ok) throw new BlobReadError(res.status);
   return parseDoc((await res.json()) as Partial<SiteEdits>);
 }
 
 async function loadDoc(): Promise<SiteEdits> {
-  if (cache && Date.now() - cache.at < 5000) return cache.data;
   const docs = await blobList(DOCS);
   const latest = docs
     .filter((blob) => blob.url)
     .sort((a, b) => blobStamp(b) - blobStamp(a) || String(b.pathname).localeCompare(String(a.pathname)))[0];
   const legacy = latest ? null : await blobHead(DOC);
   const url = latest?.url || legacy?.url;
-  if (!url) {
-    const doc = empty();
-    cache = { at: Date.now(), data: doc };
-    return doc;
-  }
-  const doc = await fetchDoc(url);
-  cache = { at: Date.now(), data: doc };
-  return doc;
+  return url ? fetchDoc(url) : empty();
 }
 
 export async function readEdits(): Promise<SiteEdits> {
@@ -160,15 +166,19 @@ async function readForWrite(): Promise<SiteEdits> {
 }
 
 export async function readPublicEdits(): Promise<SiteEdits> {
-  const doc = await readEdits();
-  return { ...doc, entries: doc.entries.filter((entry) => entry.status === "published") };
+  if (!token()) return empty();
+  try {
+    return await publicReader.read(() => publicReader.legacy(loadDoc));
+  } catch {
+    // Keep serving the same built-in pages during an outage, without caching an empty CMS.
+    return empty();
+  }
 }
 
 async function writeEdits(doc: SiteEdits) {
-  cache = null;
   const pathname = `${DOCS}${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`;
   await blobPut(pathname, JSON.stringify(doc), "application/json");
-  cache = { at: Date.now(), data: doc };
+  await publicReader.invalidate(published(doc));
   try {
     const docs = await blobList(DOCS);
     if (!docs.some((blob) => blob.pathname === pathname)) return;

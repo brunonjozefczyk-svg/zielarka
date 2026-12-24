@@ -1,4 +1,5 @@
 {
+  "git": { "deploymentEnabled": { "codex/blob-live-cache": false } },
   "headers": [
     {
       "source": "/images/(.*)",
